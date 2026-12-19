@@ -393,17 +393,7 @@ Some deployments will have data that look wrong because the logger malfunctioned
 
 While you are reviewing, write the output to a temporary folder on your computer and not to the main dataset. This is what the example above does with `tempdir()`. You can import, look at the plots, fix problems and import again as often as you like, and nothing is added to the shared data.
 
-Once every issue has been fixed and you are happy with the plots, run the same import again with `output_dataset` set to the path to our database on AWS S3. The `s3://` path below is only a placeholder, please contact me for the real path.
-
-```{r p3-s3, eval = FALSE}
-seabiRds::axytrek_to_dataset(files = ex_files,
-                             deployments = ex_dep,
-                             output_dataset = 's3://your-bucket-name/your-dataset',   # placeholder
-                             plot = FALSE,
-                             force_axes = TRUE)
-```
-
-Switching the plots off with `plot = FALSE` for the final import is fine, since you have already reviewed the data.
+Once every issue has been fixed and you are happy with the plots, the data are ready to be uploaded. Members of the Arctic Ecology Lab should follow the steps in Part 4.
 
 ### Specific considerations for Axy-trek data
 
@@ -443,6 +433,142 @@ If you want to recover these data, the start time can be entered by hand when th
 unlink(file.path(tempdir(), 'axytrek_dataset'), recursive = TRUE)
 ```
 
-#### Future work
+#### Other logger types
 
 I will continue adding tutorials for the other tag types, but the process is generally similar to what is described here. Remember to review helpfiles in seabiRds for additional information. All import functions have the format `*_to_dataset`.
+
+## Part 4: Uploading data to the Arctic Ecology Lab database
+
+This part is only for members of the Arctic Ecology Lab who are uploading reviewed data to the lab's biologging database. If you are not uploading lab data, you can stop here.
+
+Uploading should only be done in consultation with the database manager. Please contact them before you start, so they know what is being added and can confirm that your data are ready. They will also give you the credentials you need to access the database.
+
+The code in this part is not run when this vignette is built, because it needs the lab's credentials and changes the shared database.
+
+### Store your AWS keys in the project
+
+The database manager will give you an access key ID and a secret access key. Store them in a `.Renviron` file in your R project, so R can read them without the keys ever appearing in your scripts.
+
+```{r p4-renviron, eval = FALSE}
+# open (or create) a .Renviron file in your project folder
+file.edit('.Renviron')
+```
+
+Add these lines to the file, replacing the placeholder values with the keys from the database manager. Do not put `#` or quotes around them, and make sure the file ends with a blank line. Then save the file.
+
+```
+AWS_ACCESS_KEY_ID=your-access-key-id
+AWS_SECRET_ACCESS_KEY=your-secret-access-key
+AWS_DEFAULT_REGION=us-east-2
+```
+
+Restart R after saving the file, then check that the keys were found:
+
+```{r p4-check-keys, eval = FALSE}
+# should be TRUE
+Sys.getenv('AWS_ACCESS_KEY_ID') != ''
+```
+
+**Never share these keys or commit them to git.** If your project uses git, add `.Renviron` to your `.gitignore`. Note that a project `.Renviron` is used instead of your personal one in `~/.Renviron`, not in addition to it.
+
+### Import the data to S3
+
+Once your data have been reviewed (see Part 3), run the same import again with two changes: set `output_dataset` to the lab's S3 bucket, and set `plot = FALSE`, since you have already reviewed the plots. Keep the rest of your call to `seabiRds::axytrek_to_dataset()` the same as in your review. For example, if you used `force_axes = TRUE`, `fix_axes = TRUE`, `date_format`, `timezone` or `tdr = FALSE`, keep those arguments exactly as they were.
+
+```{r p4-import-s3, eval = FALSE}
+seabiRds::axytrek_to_dataset(files = my_files,         # your list of files
+                             deployments = dep,         # your formatted deployments
+                             output_dataset = 's3://arcticecology-biologging',   # no slash at the end
+                             plot = FALSE,
+                             force_axes = TRUE)         # keep any other arguments from your review
+```
+
+Write the bucket path exactly as shown, without a `/` at the end. A trailing slash would put your data in the wrong location in the bucket.
+
+Your installation of arrow needs S3 support to write to the bucket. `arrow::arrow_with_s3()` should return `TRUE`.
+
+### Add your deployments to the database
+
+The deployment data are stored in a DuckDB database on S3 (`s3://arcticecology-biologging/biologging-db.duckdb`). Only one person should update it at a time, or one upload will overwrite the other, so coordinate with the database manager first.
+
+This needs the aws.s3, DBI and duckdb packages (`install.packages(c('aws.s3', 'DBI', 'duckdb'))`). aws.s3 reads the same keys from your `.Renviron`.
+
+#### Download the database
+
+Download a copy of the database from S3 to a temporary folder on your computer.
+
+```{r p4-download, eval = FALSE}
+local_db <- file.path(tempdir(), 'biologging-db.duckdb')
+aws.s3::save_object(object = 'biologging-db.duckdb',
+                    bucket = 'arcticecology-biologging',
+                    file = local_db,
+                    overwrite = TRUE)
+```
+
+#### Connect to the database
+
+Open a connection to your local copy.
+
+```{r p4-connect, eval = FALSE}
+con <- DBI::dbConnect(duckdb::duckdb(), dbdir = local_db)
+```
+
+#### Check for deployments that are already in the database
+
+`dep_id` is the primary key of the `deployments` table, so the database does not allow duplicate deployments. If any of your `dep_id` values are already in the database, the append in the next step stops with a `Constraint Error` and none of your deployments are added. This check shows you which ones they are before you append. It should return no values. If it does, contact the database manager before continuing.
+
+```{r p4-check-existing, eval = FALSE}
+existing <- DBI::dbGetQuery(con, 'SELECT dep_id FROM deployments')
+intersect(dep$dep_id, existing$dep_id)
+```
+
+#### Append your deployments
+
+Add your formatted deployments to the `deployments` table. Your deployment table must have the same columns as the table in the database. If you used `keep` in `formatDeployments()` to add extra columns, remove them before appending, or ask the database manager about adding them to the database.
+
+```{r p4-append, eval = FALSE}
+DBI::dbAppendTable(con, 'deployments', dep)
+```
+
+#### Disconnect
+
+Close the connection. This also writes all of your changes to the database file.
+
+```{r p4-disconnect, eval = FALSE}
+DBI::dbDisconnect(con, shutdown = TRUE)
+```
+
+#### Upload the database to S3
+
+Upload your modified copy to S3, replacing the version that is there.
+
+```{r p4-upload, eval = FALSE}
+aws.s3::put_object(file = local_db,
+                   object = 'biologging-db.duckdb',
+                   bucket = 'arcticecology-biologging',
+                   multipart = TRUE)
+```
+
+### Check the upload
+
+Download the database from S3 again, to a new file, and check that your deployments are there. This reads what is really on S3, not your local copy, and `read_only = TRUE` means the check cannot change the database by accident.
+
+```{r p4-check-upload, eval = FALSE}
+check_db <- file.path(tempdir(), 'biologging-db-check.duckdb')
+aws.s3::save_object(object = 'biologging-db.duckdb',
+                    bucket = 'arcticecology-biologging',
+                    file = check_db,
+                    overwrite = TRUE)
+
+con <- DBI::dbConnect(duckdb::duckdb(), dbdir = check_db, read_only = TRUE)
+uploaded <- DBI::dbGetQuery(con, 'SELECT dep_id FROM deployments')
+DBI::dbDisconnect(con, shutdown = TRUE)
+
+# should be TRUE: every dep_id you appended is in the database on S3
+all(dep$dep_id %in% uploaded$dep_id)
+
+# should be empty: these deployments are missing from the database on S3
+setdiff(dep$dep_id, uploaded$dep_id)
+```
+
+If any deployments are missing, do not try the upload again yet. Contact the database manager first, in case someone else uploaded at the same time.
