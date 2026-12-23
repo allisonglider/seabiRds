@@ -31,8 +31,10 @@ Imports:
     stats, 
     utils
 VignetteBuilder: knitr
-Suggests: 
+Suggests:
     arrow,
+    DBI,
+    duckdb,
     knitr,
     rmarkdown,
     testthat (>= 3.0.0)
