@@ -1,0 +1,350 @@
+---
+title: "Structure of the biologging database"
+author: "Allison Patterson"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Structure of the biologging database}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#>",
+  message = FALSE   # hides duckdb's notice about where it stores files
+)
+
+# the examples need the DBI and duckdb packages
+has_db <- requireNamespace('DBI', quietly = TRUE) && requireNamespace('duckdb', quietly = TRUE)
+```
+
+This vignette describes how the Arctic Ecology Lab biologging database is organized: what is stored where, how the pieces connect, and how to get data out of it with R. It is written for people who have not worked with a database before. If you are comfortable with data frames in R, you already know most of what you need.
+
+The examples in this vignette use a small, made-up database with the same structure as the real one, so that they can run anywhere. With the real database you would connect to your own copy of the file instead (see [Getting data out with R]). The examples need the DBI and duckdb packages (`install.packages(c('DBI', 'duckdb'))`).
+
+## What is a database?
+
+A database is a collection of tables stored together in one file, plus rules about what each table can contain and how the tables relate to each other.
+
+- **A table is like a data frame.** It has named columns, and each row is one record (for example, one deployment).
+- **Each column has a type**, such as text, whole numbers, decimal numbers or date-times. Every value in a column must be that type.
+- **A key is a column that identifies each row.** Every row has a different value in its key column, and the value cannot be missing. For example, the key of the `deployments` table is `dep_id`, so there can only be one row for each `dep_id`.
+- **Tables are linked by shared columns.** The `deployments` table and the `sex` table both have a `metal_band` column, so you can look up the sex of the bird in each deployment by matching the two columns, the same way you would with `dplyr::left_join()`.
+
+Keeping information about each thing in its own table means it only has to be recorded once. The sex of a bird is stored once in the `sex` table, even if that bird has been tracked in ten different years.
+
+## Where the data are stored
+
+The biologging data are stored in two places in the lab's AWS S3 bucket (`s3://arcticecology-biologging`):
+
+- **The deployment information** (the deployment sheets, and information about sites and birds) is in a DuckDB database: a single file named `biologging-db.duckdb`. These tables are small, and the database checks every change against its rules.
+- **The biologger data** (GPS, TDR and accelerometer records) are in parquet datasets, in the `gps`, `tdr`, `acc` and `dive` folders of the bucket. These datasets are far too large for a single file. They are written by the `*_to_dataset()` functions in seabiRds, as described in `vignette('Managing-biologging-data', package = 'seabiRds')`.
+
+The two parts are linked by `dep_id`. Every record in the biologger datasets has the `dep_id` of the deployment it came from, which matches a row in the `deployments` table.
+
+## Map of the tables
+
+The database has five tables:
+
+| Table | One row for each | Key column | Linked to |
+|:------|:-----------------|:-----------|:----------|
+| `deployments` | deployment of one or more loggers on a bird | `dep_id` | `site` (by `site`), `sex` and `age` (by `metal_band`), biologger datasets (by `dep_id`) |
+| `site` | colony or study site | `site` | `deployments`, `subsite` and `age` (by `site`) |
+| `subsite` | area within a site | `subsite` | `site` (by `site`) |
+| `sex` | bird whose sex is known | `metal_band` | `deployments` (by `metal_band`) |
+| `age` | bird whose age is known | `metal_band` | `site` (by `site`), `deployments` (by `metal_band`) |
+
+```{r make-example-db, include = FALSE, eval = has_db}
+# Build a small made-up database with the same structure as the real one.
+# The table definitions are the same as in the real database; the records are invented.
+example_db <- file.path(tempdir(), 'example-biologging-db.duckdb')
+unlink(example_db)
+
+con <- DBI::dbConnect(duckdb::duckdb(), dbdir = example_db)
+
+DBI::dbExecute(con, "CREATE TABLE site(site VARCHAR PRIMARY KEY, site_lon DECIMAL(9,6) NOT NULL, site_lat DECIMAL(9,6) NOT NULL,
+  CHECK(((site_lon >= -180) AND (site_lon <= 180))), CHECK(((site_lat >= -90) AND (site_lat <= 90))))")
+
+DBI::dbExecute(con, "CREATE TABLE subsite(subsite VARCHAR PRIMARY KEY, site VARCHAR NOT NULL, subsite_lon DECIMAL(9,6) NOT NULL,
+  subsite_lat DECIMAL(9,6) NOT NULL, FOREIGN KEY (site) REFERENCES site(site),
+  CHECK(((subsite_lon >= -180) AND (subsite_lon <= 180))), CHECK(((subsite_lat >= -90) AND (subsite_lat <= 90))))")
+
+DBI::dbExecute(con, "CREATE TABLE deployments(species VARCHAR NOT NULL, metal_band INTEGER, colour_band VARCHAR,
+  dep_id VARCHAR PRIMARY KEY, site VARCHAR NOT NULL, subsite VARCHAR, nest VARCHAR, dep_lon DECIMAL(9,6) NOT NULL,
+  dep_lat DECIMAL(9,6) NOT NULL, time_released TIMESTAMP NOT NULL, time_recaptured TIMESTAMP, status_on VARCHAR,
+  status_off VARCHAR, mass_on DECIMAL(9,3), mass_off DECIMAL(9,3), gps_id VARCHAR, tdr_id VARCHAR, acc_id VARCHAR,
+  gls_id VARCHAR, mag_id VARCHAR, cam_id VARCHAR, hrl_id VARCHAR, \"exclude\" VARCHAR, fed_unfed VARCHAR,
+  FOREIGN KEY (site) REFERENCES site(site),
+  CHECK(((dep_lon >= -180) AND (dep_lon <= 180))), CHECK(((dep_lat >= -90) AND (dep_lat <= 90))),
+  CHECK((status_on IN ('E', 'C', 'FB', 'PB', 'NB', 'J'))), CHECK((status_off IN ('E', 'C', 'FB', 'PB', 'NB', 'J'))),
+  CHECK((mass_on >= 0)), CHECK((mass_off >= 0)), CHECK((fed_unfed IN ('fed', 'unfed', 'semi'))))")
+
+DBI::dbExecute(con, "CREATE TABLE sex(metal_band INTEGER PRIMARY KEY, species VARCHAR NOT NULL, sex VARCHAR NOT NULL,
+  sex_method VARCHAR NOT NULL, sex_lab VARCHAR, CHECK((sex IN ('M', 'F'))),
+  CHECK((sex_method IN ('DNA', 'Mate DNA', 'Behaviour', 'Morphology', 'Plumage'))))")
+
+DBI::dbExecute(con, "CREATE TABLE age(species VARCHAR NOT NULL, site VARCHAR NOT NULL, metal_band INTEGER PRIMARY KEY,
+  year_first_cap INTEGER, age_first_cap VARCHAR NOT NULL, FOREIGN KEY (site) REFERENCES site(site),
+  CHECK((age_first_cap IN ('Adult', 'Chick'))))")
+
+DBI::dbAppendTable(con, 'site', data.frame(site = c('Coats', 'Middleton'),
+                                           site_lon = c(-82.01, -146.33),
+                                           site_lat = c(62.95, 59.44)))
+
+DBI::dbAppendTable(con, 'subsite', data.frame(subsite = c('Coats West', 'Coats East'),
+                                              site = 'Coats',
+                                              subsite_lon = c(-82.01, -81.98),
+                                              subsite_lat = 62.95))
+
+DBI::dbAppendTable(con, 'deployments', data.frame(
+  species = c('TBMU', 'TBMU', 'TBMU', 'BLKI'),
+  metal_band = c(123456789L, 987654321L, 123456789L, 111222333L),
+  colour_band = c('X/M-X/R', NA, 'X/M-X/R', NA),
+  dep_id = c('A12_123456789_20251014', 'E07_987654321_20251015', 'A20_123456789_20261012', 'A31_111222333_20260620'),
+  site = c('Coats', 'Coats', 'Coats', 'Middleton'),
+  subsite = c('Coats West', 'Coats East', 'Coats West', NA),
+  nest = c('N042', 'N108', 'N042', NA),
+  dep_lon = c(-82.01, -81.98, -82.01, -146.33),
+  dep_lat = c(62.95, 62.95, 62.95, 59.44),
+  time_released = as.POSIXct(c('2025-10-14 13:30', '2025-10-15 15:15', '2026-10-12 14:00', '2026-06-20 18:00'), tz = 'UTC'),
+  time_recaptured = as.POSIXct(c('2025-10-20 18:05', NA, '2026-10-17 12:30', '2026-06-22 19:45'), tz = 'UTC'),
+  status_on = c('E', 'C', 'E', 'C'),
+  status_off = c('E', NA, 'C', 'C'),
+  mass_on = c(980, 1010, 975, 410),
+  mass_off = c(955, NA, 960, 398),
+  gps_id = c('A12', 'E07', 'A20', 'A31'),
+  tdr_id = c('A12', NA, 'A20', 'A31'),
+  acc_id = c('A12', NA, 'A20', 'A31'),
+  gls_id = NA_character_, mag_id = NA_character_, cam_id = NA_character_, hrl_id = NA_character_,
+  exclude = c(NA, NA, NA, 'Fed'),
+  fed_unfed = c(NA, NA, NA, 'fed')
+))
+
+DBI::dbAppendTable(con, 'sex', data.frame(metal_band = c(123456789L, 111222333L),
+                                          species = c('TBMU', 'BLKI'),
+                                          sex = c('F', 'M'),
+                                          sex_method = c('DNA', 'Behaviour'),
+                                          sex_lab = c('McGill', NA)))
+
+DBI::dbAppendTable(con, 'age', data.frame(species = 'TBMU', site = 'Coats', metal_band = 123456789L,
+                                          year_first_cap = 2012L, age_first_cap = 'Chick'))
+
+DBI::dbDisconnect(con, shutdown = TRUE)
+```
+
+## The tables
+
+### deployments
+
+Each row is one deployment: one release of a bird with one or more loggers. The columns are the same as the output of `formatDeployments()`, and the help page for that function (`?seabiRds::formatDeployments`) describes them in more detail.
+
+| Column | Type | What it holds |
+|:-------|:-----|:--------------|
+| `species` | text, required | Four-letter AOU species code (e.g. TBMU) |
+| `metal_band` | whole number | Metal band number, 8 or 9 digits |
+| `colour_band` | text | Colour band code |
+| `dep_id` | text, **key** | Deployment ID, unique to each deployment |
+| `site` | text, required | Site of the deployment; must be in the `site` table |
+| `subsite` | text | Area within the site |
+| `nest` | text | Nest ID |
+| `dep_lon`, `dep_lat` | decimal, required | Location of the deployment (decimal degrees) |
+| `time_released` | date-time, required | When the bird was released with the logger(s), in UTC |
+| `time_recaptured` | date-time | When the bird was recaptured, in UTC. Blank for loggers that are not recovered (e.g. remote-download loggers) |
+| `status_on`, `status_off` | text | Breeding status at the start and end of the deployment: E (eggs), C (chicks), FB (failed breeder), NB (non-breeder), PB (pre-breeder), J (juvenile) |
+| `mass_on`, `mass_off` | decimal | Bird mass (g) at the start and end of the deployment |
+| `gps_id`, `tdr_id`, `acc_id`, `gls_id`, `mag_id`, `cam_id`, `hrl_id` | text | ID of each type of logger deployed (GPS, TDR, accelerometer, GLS, magnetometer, camera, heart rate logger). A logger that records several data types has its ID in each of those columns |
+| `exclude` | text | Notes on deployments that may be unsuitable for other analyses (e.g. a treatment, or a logger malfunction) |
+| `fed_unfed` | text | Fed, unfed or semi-fed treatment group (black-legged kittiwakes at Middleton only) |
+
+A bird that is tracked more than once has more than one row, one for each deployment, all with the same `metal_band`.
+
+### site
+
+Each row is one site, with a single location for the colony.
+
+| Column | Type | What it holds |
+|:-------|:-----|:--------------|
+| `site` | text, **key** | Site name, as used in the `site` column of the other tables |
+| `site_lon`, `site_lat` | decimal, required | Location of the site (decimal degrees) |
+
+### subsite
+
+Some sites have distinct areas within them. Each row is one subsite.
+
+| Column | Type | What it holds |
+|:-------|:-----|:--------------|
+| `subsite` | text, **key** | Subsite name |
+| `site` | text, required | The site the subsite belongs to; must be in the `site` table |
+| `subsite_lon`, `subsite_lat` | decimal, required | Location of the subsite (decimal degrees) |
+
+### sex
+
+Each row is one bird whose sex is known. Birds are identified by their metal band, so the sex of a bird is recorded once, however many times it has been tracked.
+
+| Column | Type | What it holds |
+|:-------|:-----|:--------------|
+| `metal_band` | whole number, **key** | Metal band number |
+| `species` | text, required | Four-letter AOU species code |
+| `sex` | text, required | M or F |
+| `sex_method` | text, required | How the sex was determined: DNA, Mate DNA, Behaviour, Morphology or Plumage |
+| `sex_lab` | text | Lab that did the DNA sexing, if it was done in a lab |
+
+### age
+
+Each row is one bird of known age, usually a bird banded as a chick.
+
+| Column | Type | What it holds |
+|:-------|:-----|:--------------|
+| `species` | text, required | Four-letter AOU species code |
+| `site` | text, required | Site where the bird was first captured; must be in the `site` table |
+| `metal_band` | whole number, **key** | Metal band number |
+| `year_first_cap` | whole number | Year the bird was first captured |
+| `age_first_cap` | text, required | Age when first captured: Adult or Chick |
+
+## Rules the database enforces
+
+The database checks every change against a set of rules. If new data break any rule, the database refuses the change with an error, and **none** of the new rows are added, not just the ones with the problem. This protects the data from mistakes, such as adding the same deployment twice.
+
+The rules are:
+
+- **Keys must be unique and cannot be missing.** For example, a `dep_id` that is already in `deployments` cannot be added again, and every row must have one.
+- **Required columns cannot be missing.** These are marked "required" in the tables above.
+- **Linked values must exist.** The `site` of a deployment, subsite or bird of known age must already be in the `site` table. A deployment from a new site cannot be added until the database manager has added the site.
+- **Values must be allowed.** Coordinates must be between -180 and 180 (longitude) and -90 and 90 (latitude), masses cannot be negative, and columns with a fixed list of values (such as `status_on`, `sex` or `fed_unfed`) only accept the values listed above.
+
+For example, trying to add a deployment whose `dep_id` is already in the database:
+
+```{r rule-key, eval = has_db}
+con <- DBI::dbConnect(duckdb::duckdb(), dbdir = example_db)
+
+dep <- DBI::dbReadTable(con, 'deployments')
+repeat_dep <- dep[1, ]
+
+tryCatch(DBI::dbAppendTable(con, 'deployments', repeat_dep),
+         error = function(e) cat(strsplit(conditionMessage(e), '\n')[[1]][1]))
+```
+
+Or a deployment at a site that is not in the `site` table:
+
+```{r rule-site, eval = has_db}
+new_site <- dep[1, ]
+new_site$dep_id <- 'A40_123456789_20270610'
+new_site$site <- 'Prince Leopold'
+
+tryCatch(DBI::dbAppendTable(con, 'deployments', new_site),
+         error = function(e) cat(strsplit(conditionMessage(e), '\n')[[1]][1]))
+
+DBI::dbDisconnect(con, shutdown = TRUE)
+```
+
+In both cases nothing was added, so the `deployments` table is unchanged.
+
+## Getting data out with R
+
+### Connect to the database
+
+To work with the real database, download a copy of `biologging-db.duckdb` from S3 (see Part 4 of `vignette('Managing-biologging-data', package = 'seabiRds')`, or ask the database manager), and connect to that file. Use `read_only = TRUE` whenever you only want to read data, so that you cannot change anything by accident.
+
+```{r connect, eval = has_db}
+con <- DBI::dbConnect(duckdb::duckdb(), dbdir = example_db, read_only = TRUE)   # use the path to your copy
+
+DBI::dbListTables(con)
+```
+
+`DBI::dbListFields()` lists the columns in a table:
+
+```{r fields, eval = has_db}
+DBI::dbListFields(con, 'sex')
+```
+
+### Read tables into R
+
+The tables in the database are small, so the easiest way to use them is to read each one into R as a data frame with `DBI::dbReadTable()`. From then on you can work with them like any other data frame.
+
+```{r read-tables, eval = has_db}
+deployments <- DBI::dbReadTable(con, 'deployments')
+sex <- DBI::dbReadTable(con, 'sex')
+age <- DBI::dbReadTable(con, 'age')
+site <- DBI::dbReadTable(con, 'site')
+
+deployments[, c('dep_id', 'species', 'site', 'metal_band', 'time_released')]
+```
+
+Date-times come back as `POSIXct` values in UTC, and decimal columns come back as numbers.
+
+When you have read the tables you need, close the connection:
+
+```{r disconnect, eval = has_db}
+DBI::dbDisconnect(con, shutdown = TRUE)
+```
+
+### Join tables together
+
+Because the tables are linked by shared columns, you can combine them with joins. For example, to add the sex of each bird to its deployments, join on `metal_band`. `dplyr::left_join()` keeps every deployment, and fills `sex` with `NA` for birds whose sex is not known.
+
+```{r join-sex, eval = has_db}
+dep_sex <- dplyr::left_join(deployments,
+                            sex[, c('metal_band', 'sex', 'sex_method')],
+                            by = 'metal_band')
+
+dep_sex[, c('dep_id', 'species', 'metal_band', 'sex', 'sex_method')]
+```
+
+The same idea works for the other tables, for example joining `age` on `metal_band` to get the year a bird was first captured, or `site` on `site` to get the colony location.
+
+```{r join-age, eval = has_db}
+dep_age <- dplyr::left_join(deployments,
+                            age[, c('metal_band', 'year_first_cap', 'age_first_cap')],
+                            by = 'metal_band')
+
+dep_age$age_years <- as.integer(format(dep_age$time_released, '%Y')) - dep_age$year_first_cap
+
+dep_age[, c('dep_id', 'metal_band', 'year_first_cap', 'age_first_cap', 'age_years')]
+```
+
+Here `age_years` is only a true age for birds first captured as chicks. For birds first captured as adults it is the minimum age.
+
+### Combine with the biologger data
+
+The GPS, TDR and accelerometer data are in parquet datasets, which are read with the arrow package. As with the deployments, filter the data you need before collecting it into R, then join it to the deployment information by `dep_id`. For example, to get the deployed GPS locations of female thick-billed murres:
+
+```{r gps-join, eval = FALSE}
+# deployments of female TBMU
+female_tbmu <- dep_sex[dep_sex$species == 'TBMU' & dep_sex$sex %in% 'F', ]
+
+gps <- arrow::open_dataset('s3://arcticecology-biologging/gps') |>
+  dplyr::filter(species == 'TBMU', deployed == 1) |>
+  dplyr::collect()
+
+gps <- dplyr::inner_join(gps, female_tbmu[, c('dep_id', 'sex', 'status_on')], by = 'dep_id')
+```
+
+The biologger datasets already have `site`, `subsite`, `species`, `year`, `metal_band` and `dep_id` columns, so you can filter on those before collecting. Filtering first means only the files you need are downloaded.
+
+### Using SQL
+
+Databases are usually queried with SQL, a language for asking a database for data. You do not need SQL to use this database, because the tables can be read into R and handled with dplyr, but you may see it in other examples. `DBI::dbGetQuery()` sends SQL to the database and returns the result as a data frame. For example, this query returns the deployments at Coats, with the sex of each bird:
+
+```{r sql, eval = has_db}
+con <- DBI::dbConnect(duckdb::duckdb(), dbdir = example_db, read_only = TRUE)
+
+DBI::dbGetQuery(con, "
+  SELECT deployments.dep_id, deployments.species, sex.sex
+  FROM deployments
+  LEFT JOIN sex ON deployments.metal_band = sex.metal_band
+  WHERE deployments.site = 'Coats'
+")
+
+DBI::dbDisconnect(con, shutdown = TRUE)
+```
+
+This does the same thing as reading the two tables, joining them with `dplyr::left_join()` and filtering to Coats.
+
+```{r cleanup, include = FALSE, eval = has_db}
+unlink(example_db)
+```
+
+## Questions and changes
+
+Please contact the database manager if you have questions about the database, find an error in it, or need something changed, such as adding a new site, adding columns, or correcting a deployment that is already in the database. To add new deployments, follow Part 4 of `vignette('Managing-biologging-data', package = 'seabiRds')`.

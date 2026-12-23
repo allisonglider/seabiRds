@@ -493,6 +493,8 @@ The deployment data are stored in a DuckDB database on S3 (`s3://arcticecology-b
 
 This needs the aws.s3, DBI and duckdb packages (`install.packages(c('aws.s3', 'DBI', 'duckdb'))`). aws.s3 reads the same keys from your `.Renviron`.
 
+If your deployments are from a site that is not yet in the database, ask the database manager to add the site first. The database refuses deployments from sites it does not know. See `vignette('Biologging-database-structure', package = 'seabiRds')` for how the database is organized.
+
 #### Download the database
 
 Download a copy of the database from S3 to a temporary folder on your computer.
